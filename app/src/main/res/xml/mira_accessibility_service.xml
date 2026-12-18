@@ -1,5 +1,5 @@
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:description="MiraEdit can observe CapCut or VN screens, pause at paywalls, and provide an emergency stop bubble. It never activates purchase or Pro controls."
+    
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackSpoken"
     android:notificationTimeout="150"
