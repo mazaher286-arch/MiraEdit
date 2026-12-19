@@ -227,6 +227,48 @@ object FFmpegDriver {
         }
         capped.add(targetTotal)
 
+        // Even a single raw clip must be split/trimmed at reference beat/cut timestamps.
+        // If reference cuts were absent or fell outside the raw footage, derive split points
+        // from detected beats (or an even 2s grid as a last resort).
+        if (capped.size == 2 && targetTotal >= 0.9) {
+            val beatTimes = editPlan.beats.map { round3(it) }
+                .filter { it > MIN_SHOT_DURATION && it < targetTotal - MIN_SHOT_DURATION }
+                .distinct()
+                .sorted()
+            val chosen = mutableListOf<Double>()
+            val desiredGap = max(0.8, targetTotal / 16.0)
+            var last = 0.0
+            for (beat in beatTimes) {
+                if (beat - last < desiredGap) continue
+                if (targetTotal - beat < MIN_SHOT_DURATION) continue
+                chosen.add(beat)
+                last = beat
+                if (chosen.size >= 15) break
+            }
+            if (chosen.isEmpty()) {
+                val segmentsWanted = if (targetTotal >= 1.5) {
+                    min(8, max(3, Math.round(targetTotal / 1.5).toInt()))
+                } else {
+                    2
+                }
+                val interval = targetTotal / segmentsWanted.toDouble()
+                if (interval >= 0.4) {
+                    for (i in 1 until segmentsWanted) chosen.add(round3(i * interval))
+                }
+            }
+            if (chosen.isNotEmpty()) {
+                val merged = mutableListOf(0.0)
+                for (boundary in chosen.sorted()) {
+                    if (boundary - merged.last() >= MIN_SHOT_DURATION && targetTotal - boundary >= MIN_SHOT_DURATION) {
+                        merged.add(round3(boundary))
+                    }
+                }
+                merged.add(targetTotal)
+                capped.clear()
+                capped.addAll(merged)
+            }
+        }
+
         val clipEdges = mutableListOf<Double>()
         var edge = 0.0
         for (clip in videoClips.dropLast(1)) {
@@ -572,6 +614,7 @@ object FFmpegDriver {
         // Per-segment video chains
         val speeds = if (fx.speedRamp) ProFx.planSpeedRamps(plan.shots, fx, seed) else emptyList()
         val motionFx = fx.copy(zoom = plan.zoom, shakeZoom = fx.shakeZoom)
+        var segmentTimelineStart = 0.0
         for ((i, seg) in plan.segments.withIndex()) {
             val shotIdx: Int
             val shot: Shot
@@ -583,6 +626,16 @@ object FFmpegDriver {
                 shot = Shot(0, 0.0, seg.duration, seg.duration)
             }
             val d = seg.duration
+            val segStartOnTimeline = segmentTimelineStart
+            segmentTimelineStart = round3(segmentTimelineStart + d)
+            val localShot = Shot(
+                index = shot.index,
+                start = segStartOnTimeline,
+                end = round3(segStartOnTimeline + d),
+                duration = d,
+                referenceStart = shot.referenceStart,
+                referenceEnd = shot.referenceEnd,
+            )
             val amount = speeds.getOrNull(shotIdx)?.amount ?: 0.0
             val rampExpr = if (fx.speedRamp && amount != 0.0) ProFx.speedRampExpr(d, amount) else null
             val chain = mutableListOf<String>()
@@ -599,7 +652,7 @@ object FFmpegDriver {
             chain.add("scale=$w:$h:force_original_aspect_ratio=increase:flags=bicubic")
             chain.add("crop=$w:$h")
             val motion = if (motionFx.zoom || motionFx.shakeZoom) {
-                ProFx.planMotion(shot, beats, motionFx, fps = fps, width = w, height = h, seed = seed + shotIdx)
+                ProFx.planMotion(localShot, beats, motionFx, fps = fps, width = w, height = h, seed = seed + shotIdx)
             } else null
             if (rampExpr.isNullOrEmpty()) chain.add("fps=$fps")
             motion?.zoompan?.let { chain.add(it) }
@@ -611,6 +664,10 @@ object FFmpegDriver {
                 chain.add("trim=duration=${fmt3(d + pad)}")
                 chain.add("setpts=PTS-STARTPTS")
             }
+            // Normalise fps/timebase/pixel format so xfade accepts every input link.
+            chain.add("fps=$fps")
+            chain.add("setpts=PTS-STARTPTS")
+            chain.add("settb=AVTB")
             chain.add("format=yuv420p")
             filters.add("[$i:v]" + chain.joinToString(",") + "[v$i]")
         }
@@ -636,7 +693,17 @@ object FFmpegDriver {
 
         // Glitch bursts + captions -> [vout]
         val vtail = mutableListOf<String>()
-        val glitchCuts = resolveGlitchCuts(usedTrans)
+        val glitchCuts = resolveGlitchCuts(usedTrans).ifEmpty {
+            // Short edits (e.g. a single clip split in two) still get one visible glitch burst
+            // even when the only transition is a flash.
+            if (useXfade && total >= 0.8) {
+                val candidates = beats.filter { it > 0.25 && it < total - 0.25 }
+                val at = candidates.getOrNull(candidates.size / 2) ?: (total / 2.0)
+                listOf(round3(at))
+            } else {
+                emptyList()
+            }
+        }
         if (glitchCuts.isNotEmpty()) {
             val enabled = glitchCuts.joinToString("+") { t ->
                 "between(t,${fmt3(max(0.0, t - 0.02))},${fmt3(t + 0.14)})"
@@ -652,7 +719,7 @@ object FFmpegDriver {
             val enabled = blurWindows.joinToString("+") { (start, end) ->
                 "between(t,${fmt3(start)},${fmt3(end)})"
             }
-            vtail.add("boxblur=lr=2:cr=1:enable='$enabled'")
+            vtail.add("boxblur=2:1:enable='$enabled'")
         }
         val captionPath = plan.captionFile
         if (fx.autoCaptions && captionPath != null && File(captionPath).isFile) {
@@ -769,7 +836,7 @@ object FFmpegDriver {
         if (sfxCues.isNotEmpty()) {
             val labels = mutableListOf<String>()
             for ((j, cue) in sfxCues.withIndex()) {
-                val ms = max(0, Math.round(cue.at * 1000.0).toInt())
+                val ms = max(1, Math.round(cue.at * 1000.0).toInt())
                 filters.add(
                     "[${cue.inputIndex}:a]aformat=sample_rates=$AUDIO_RATE:" +
                         "channel_layouts=stereo,volume=${fmt3(cue.gain)}," +

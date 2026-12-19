@@ -76,9 +76,14 @@ class MiraRenderer(private val context: Context) {
                 buildFallbackPlan(clipInfos, audioFile?.path)
             }
             onLog(
-                "Plan ready: ${plan.cuts.size} cut(s), ${plan.beats.size} beat(s), " +
-                    "${plan.pacingSummary} pacing, ${plan.aspectRatio}",
+                "[PLAN] Detected cuts: ${plan.cuts.size} · beats: ${plan.beats.size} · " +
+                    "duration: ${fmt2(plan.totalDuration)}s · pacing: ${plan.pacingSummary} · ${plan.aspectRatio}",
             )
+            val sourceColorStats = runCatching {
+                ProFx.extractColorStats(clipInfos.first().path, context.cacheDir)
+            }.onFailure { e ->
+                onLog("[ANALYZE] Source colour stats skipped: ${e.message ?: "error"}")
+            }.getOrNull()
 
             val fx = FxOptions(
                 speedRamp = "Speed Ramp" in request.effects,
@@ -96,6 +101,7 @@ class MiraRenderer(private val context: Context) {
                 sfxGain = 0.8,
                 voiceoverPath = voiceoverFile?.path,
                 colorStats = plan.colorStats,
+                sourceColorStats = sourceColorStats,
                 sfxDir = File(context.filesDir, "sfx").absolutePath,
                 seed = 0,
             )
@@ -114,6 +120,10 @@ class MiraRenderer(private val context: Context) {
             val proActive = ProFx.fxActive(renderPlan.fx)
             val activeNames = ProFx.describeFx(renderPlan.fx)
             onLog(
+                "[PLAN] Timeline: ${renderPlan.segments.size} segment(s) · ${renderPlan.shots.size} shot(s) · " +
+                    "${renderPlan.snappedCuts} beat-snapped cut(s) across ${fmt2(renderPlan.duration)}s",
+            )
+            onLog(
                 "Rendering ${fmt2(renderPlan.duration)}s at ${renderPlan.width}x${renderPlan.height} " +
                     "(${renderPlan.segments.size} segment(s)" +
                     (if (activeNames.isNotEmpty()) ", FX: ${activeNames.joinToString(", ")}" else "") + ")…",
@@ -126,31 +136,25 @@ class MiraRenderer(private val context: Context) {
             }
 
             val args = FFmpegDriver.buildFfmpegCommand(renderPlan, renderedOutput.absolutePath)
-            var session = FFmpegKit.executeWithArguments(args.toTypedArray())
-            var success = ReturnCode.isSuccess(session.returnCode) && renderedOutput.isFile && renderedOutput.length() > 0L
-
-            if (!success && proActive) {
-                val proTail = ((session.allLogsAsString ?: "") + "\n" + (session.failStackTrace ?: ""))
-                    .trim().takeLast(300)
-                onLog("[WARN] Pro FX render failed; retrying plain FFmpeg render…")
-                for (path in cleanupPaths) runCatching { File(path).delete() }
-                cleanupPaths.clear()
-                renderPlan.fx.fxFallback = true
-                val plainPlan = renderPlan.copy(
-                    fx = FxOptions(zoom = renderPlan.zoom),
-                    captionFile = null,
+            val filterIndex = args.indexOf("-filter_complex")
+            val graph = if (filterIndex >= 0) args.getOrNull(filterIndex + 1).orEmpty() else ""
+            if (proActive && renderPlan.segments.size >= 2) {
+                val xfadeCount = Regex("xfade=transition=").findAll(graph).count()
+                onLog(
+                    "[PLAN] Graph check: xfade=$xfadeCount · offset=${graph.contains(":offset=")} · " +
+                        "timebase=${graph.contains("settb=AVTB")} · yuv420p=${graph.contains("format=yuv420p")} · " +
+                        "colorbalance=${graph.contains("colorbalance=")}",
                 )
-                val fallbackArgs = FFmpegDriver.buildFfmpegCommand(plainPlan, renderedOutput.absolutePath)
-                session = FFmpegKit.executeWithArguments(fallbackArgs.toTypedArray())
-                success = ReturnCode.isSuccess(session.returnCode) && renderedOutput.isFile && renderedOutput.length() > 0L
-                if (success) {
-                    onLog("[WARN] Pro FX were skipped (${proTail.ifBlank { "render failure" }}); plain render succeeded.")
-                }
             }
+            val session = FFmpegKit.executeWithArguments(args.toTypedArray())
+            val success = ReturnCode.isSuccess(session.returnCode) && renderedOutput.isFile && renderedOutput.length() > 0L
             if (!success) {
+                // Never silently fall back to an unchanged clip + music copy. Surface the real FFmpeg error.
                 val detail = ((session.allLogsAsString ?: "") + "\n" + (session.failStackTrace ?: ""))
-                    .trim().lines().filter { it.isNotBlank() }.takeLast(6).joinToString(" | ")
-                throw MediaException(detail.ifBlank { "FFmpeg render failed" })
+                    .trim().lines().filter { it.isNotBlank() }.takeLast(10).joinToString(" | ")
+                val message = "[FFMPEG ERROR] " + detail.ifBlank { "FFmpeg render failed (exit ${session.returnCode ?: "unknown"})" }
+                onLog(message)
+                throw MediaException(message)
             }
 
             // Verify before publishing.
@@ -170,6 +174,49 @@ class MiraRenderer(private val context: Context) {
         } finally {
             output?.let { runCatching { it.delete() } }
             for (path in cleanupPaths) runCatching { File(path).delete() }
+            for (file in tempFiles) runCatching { file.delete() }
+        }
+    }
+
+    /** Analyze the reference (or raw clips as fallback) to build the edit plan for CapCut/VN automation. */
+    fun analyzeOnly(request: RenderRequest, onLog: (String) -> Unit = {}): EditPlan {
+        val tempFiles = mutableListOf<File>()
+        try {
+            val stamp = System.currentTimeMillis()
+            val clipFiles = request.clipUris.mapIndexed { index, uri ->
+                copyUri(uri, "mira_plan_clip_${index}_$stamp.mp4").also { tempFiles.add(it) }
+            }
+            val referenceFile = request.referenceUri?.let { uri ->
+                copyUri(uri, "mira_plan_ref_$stamp.mp4").also { tempFiles.add(it) }
+            }
+            val audioFile = request.audioUri?.let { uri ->
+                copyUri(uri, "mira_plan_audio_$stamp.dat").also { tempFiles.add(it) }
+            }
+            val clipInfos = clipFiles.mapNotNull { file ->
+                runCatching { probeMedia(file.path) }.getOrNull()?.takeIf { it.hasVideo && it.duration > 0.05 }
+            }
+            if (referenceFile == null && clipInfos.isEmpty()) {
+                throw MediaException("Choose a reference video or at least one raw clip first.")
+            }
+            val plan: EditPlan = if (referenceFile != null) {
+                onLog("Analyzing reference video for edit plan…")
+                Analyzer.analyzeReference(
+                    referencePath = referenceFile.path,
+                    tempDir = context.cacheDir,
+                    audioPath = audioFile?.path,
+                    sceneThreshold = Analyzer.SCENE_THRESHOLD,
+                    log = onLog,
+                )
+            } else {
+                onLog("No reference selected; building edit plan from raw clips…")
+                buildFallbackPlan(clipInfos, audioFile?.path)
+            }
+            onLog(
+                "Edit plan: ${plan.cuts.size} cut(s), ${plan.beats.size} beat(s), " +
+                    "${fmt2(plan.totalDuration)}s, ${plan.aspectRatio}",
+            )
+            return plan
+        } finally {
             for (file in tempFiles) runCatching { file.delete() }
         }
     }

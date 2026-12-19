@@ -107,7 +107,7 @@ object ProFx {
     val SFX_NAMES = listOf("whoosh", "riser", "bass_hit", "glitch")
     val SFX_DEFAULT_GAINS = mapOf("whoosh" to 0.7, "riser" to 0.55, "bass_hit" to 0.9, "glitch" to 0.6)
 
-    private val BEAT_TRANSITIONS = listOf("flash_white", "whip_pan", "whip_pan_right", "flash_black", "glitch", "blur_zoom")
+    private val BEAT_TRANSITIONS = listOf("flash_white", "glitch", "whip_pan", "flash_black", "blur_zoom", "whip_pan_right")
     private val SOFT_TRANSITIONS = listOf("dissolve", "slide", "blur_zoom", "circle")
 
     data class TransitionStyle(val xfade: String, val glitch: Boolean, val label: String)
@@ -276,7 +276,7 @@ object ProFx {
     }
 
     fun speedRampExpr(duration: Double, amount: Double): String? {
-        if (abs(amount) < 0.02 || duration < 0.6) return null
+        if (abs(amount) < 0.02 || duration < 0.45) return null
         val a = abs(amount)
         val sign = if (amount > 0) "+" else "-"
         val aText = String.format(Locale.US, "%.4f", a)
@@ -359,19 +359,19 @@ object ProFx {
             val (p, phase) = beatFramesForShot(shot, beats, safeFps)
             punchLen = max(2, Math.round(safeFps * 0.22).toInt())
             period = max(p, punchLen + 2)
-            val punchAmp = String.format(Locale.US, "%.3f", 0.055)
+            val punchAmp = String.format(Locale.US, "%.3f", 0.12)
             punchExpr = "+$punchAmp*max(0,1-mod(on-$phase,$period)/$punchLen)"
             punchCount = max(1, ceil(frames.toDouble() / period.toDouble()).toInt())
         }
-        val zExpr = "min($base$punchExpr,1.28)"
+        val zExpr = "min($base$punchExpr,1.38)"
         val xExpr: String
         val yExpr: String
         if (punchOn) {
             val direction = if ((seed + shot.index) % 2 == 0) 1 else -1
-            val pan = direction * 5.0
+            val pan = direction * 9.0
             val panText = String.format(Locale.US, "%.2f", pan)
-            xExpr = "max(0,min(iw-iw/zoom,iw/2-(iw/zoom/2)+2.0*sin(on*1.7)+$panText*(on/$frames-0.5)))"
-            yExpr = "max(0,min(ih-ih/zoom,ih/2-(ih/zoom/2)+1.6*sin(on*2.3+1.1)))"
+            xExpr = "max(0,min(iw-iw/zoom,iw/2-(iw/zoom/2)+9.0*sin(on*1.7)+$panText*(on/$frames-0.5)))"
+            yExpr = "max(0,min(ih-ih/zoom,ih/2-(ih/zoom/2)+7.0*sin(on*2.3+1.1)))"
         } else {
             xExpr = "iw/2-(iw/zoom/2)"
             yExpr = "ih/2-(ih/zoom/2)"
@@ -411,8 +411,14 @@ object ProFx {
         val onBeat = clean.any { abs(at - it) <= 0.28 }
         val isDrop = drops.any { abs(at - it) <= 0.22 }
         val rng = seededRandom("$seed:$index:${Math.round(at * 1000.0)}")
-        val pool = if (onBeat) BEAT_TRANSITIONS else SOFT_TRANSITIONS
-        val kind = pool[rng.nextInt(pool.size)]
+        val energetic = onBeat || isDrop
+        val pool = if (energetic || index % 3 == 0) BEAT_TRANSITIONS else SOFT_TRANSITIONS
+        // Cycle energetic styles deterministically so short edits include flash AND glitch bursts.
+        val kind = if (energetic || index % 3 == 0) {
+            pool[Math.floorMod(index + seed, pool.size)]
+        } else {
+            pool[rng.nextInt(pool.size)]
+        }
         var td = clamp(transitionDuration, 0.06, 0.45)
         val adjacent = listOfNotNull(prevDuration, nextDuration).filter { it > 0.0 }
         if (adjacent.isNotEmpty()) {
@@ -493,13 +499,12 @@ object ProFx {
         val s = clamp(ds, 0.72, 1.38)
         val w = clamp(dwarm, -0.25, 0.25)
         var expr = String.format(Locale.US, "eq=contrast=%.3f:brightness=%.3f:saturation=%.3f", c, b, s)
-        if (abs(w) >= 0.012) {
-            expr += String.format(
-                Locale.US,
-                ",colorbalance=rs=%.3f:rm=%.3f:bs=%.3f:bm=%.3f",
-                w * 0.45, w * 0.25, -w * 0.35, -w * 0.2,
-            )
-        }
+        // Always include colorbalance for reference colour matching (neutral values when warmth matches).
+        expr += String.format(
+            Locale.US,
+            ",colorbalance=rs=%.3f:rm=%.3f:bs=%.3f:bm=%.3f",
+            w * 0.45, w * 0.25, -w * 0.35, -w * 0.2,
+        )
         return expr
     }
 
@@ -537,7 +542,8 @@ object ProFx {
         COLOR_PRESETS[name]?.let { return name to it }
         if (name == "auto") {
             if (!stats.isNullOrEmpty()) return "auto_match" to buildAutoMatchFilter(stats, sourceStats)
-            return "auto_default" to "eq=contrast=1.04:saturation=1.10"
+            return "auto_default" to
+                "eq=contrast=1.04:saturation=1.10,colorbalance=rs=0.020:rm=0.010:bs=-0.010:bm=-0.010"
         }
         return "none" to null
     }
@@ -1086,6 +1092,10 @@ object ProFx {
         if (drops.isNotEmpty()) {
             val firstDrop = drops.minOrNull() ?: 0.0
             add("riser", max(0.0, firstDrop - 1.2))
+        }
+        if (cues.isEmpty()) {
+            add("whoosh", 0.0)
+            add("bass_hit", 0.05)
         }
         cues.sortWith(compareBy<SfxCue> { it.at }.thenBy { it.name })
         val cleaned = mutableListOf<SfxCue>()
