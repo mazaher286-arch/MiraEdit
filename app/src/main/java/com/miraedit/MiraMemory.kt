@@ -223,7 +223,7 @@ object MiraMemory {
     fun reset() {
         val changed = synchronized(lock) {
             if (!loaded) return
-            if (data == MiraMemoryData()) return false
+            if (data == MiraMemoryData()) return@synchronized false
             data = MiraMemoryData()
             saveLocked()
             revision++
