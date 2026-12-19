@@ -111,7 +111,7 @@ class MiraForegroundService : Service(), MiraState.Listener {
                     // Fresh start or START_STICKY restart after the system killed us.
                     MiraState.paused = false
                     MiraState.pauseReason = ""
-                    if (!MiraState.automationActive) {
+                    if (!MiraState.automationActive && !MiraState.goalRunning) {
                         MiraState.action = "Mira is active — waiting for your choice"
                     }
                     MiraState.hint = ""
@@ -177,6 +177,7 @@ class MiraForegroundService : Service(), MiraState.Listener {
     }
 
     private fun stopAssistant() {
+        MiraBrain.cancelActive()
         MiraAccessibilityService.instance?.stopAutomation("Stopped by user")
         MiraState.stopAutomation("Mira stopped")
         MiraState.serviceRunning = false
@@ -206,6 +207,8 @@ class MiraForegroundService : Service(), MiraState.Listener {
         val paused = MiraState.paused
         val title = when {
             paused -> "Mira paused"
+            MiraState.goalRunning && MiraState.goalTotal > 0 ->
+                "MiraMind ${MiraState.goalStep.coerceAtLeast(1)}/${MiraState.goalTotal} • Goal"
             MiraState.automationActive && MiraState.currentApp.isNotBlank() -> "Mira auto-editing • ${MiraState.currentApp}"
             else -> "Mira is active"
         }
@@ -437,7 +440,12 @@ class MiraForegroundService : Service(), MiraState.Listener {
 
     private fun applyBubbleState() {
         val app = MiraState.currentApp.ifBlank { "Active" }
-        titleText?.text = if (MiraState.paused) "✦ MIRA • PAUSED" else "✦ MIRA • $app"
+        titleText?.text = when {
+            MiraState.paused -> "✦ MIRA • PAUSED"
+            MiraState.goalRunning && MiraState.goalTotal > 0 ->
+                "✦ MIRA • GOAL ${MiraState.goalStep.coerceIn(1, MiraState.goalTotal)}/${MiraState.goalTotal}"
+            else -> "✦ MIRA • $app"
+        }
         actionText?.text = MiraState.action.ifBlank { "Mira is ready" }
         val hint = MiraState.hint
         hintText?.text = hint
@@ -463,8 +471,9 @@ class MiraForegroundService : Service(), MiraState.Listener {
         stopButton = null
         releaseWakeLock()
         if (MiraState.serviceRunning) {
+            MiraBrain.cancelActive()
             MiraState.serviceRunning = false
-            if (MiraState.automationActive) {
+            if (MiraState.automationActive || MiraState.goalRunning) {
                 MiraAccessibilityService.instance?.stopAutomation("Mira stopped")
                 MiraState.stopAutomation("Mira stopped")
             }

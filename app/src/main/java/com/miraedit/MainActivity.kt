@@ -31,7 +31,7 @@ import androidx.compose.ui.unit.*
 import androidx.core.content.ContextCompat
 import java.util.Locale
 
-private val FX_NAMES = listOf("Speed Ramp", "Beat Zoom", "Transitions", "Color Match", "Auto Captions", "SFX")
+private val FX_NAMES = MIRA_FX_NAMES
 private const val DEFAULT_CAPTION_TEXT =
     "Namaste doston|Aaj ka edit ekdum trending|Mira ne banaya hai|Speed ramp aur captions ke saath|Beat pe zoom punches|Color grade bhi mast|Like aur subscribe karo"
 
@@ -70,11 +70,34 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     var colorPreset by mutableStateOf("auto")
     var status by mutableStateOf("Ready when you are")
     var listening by mutableStateOf(false)
+    var goalText by mutableStateOf("")
+    var goalRunning by mutableStateOf(false)
+        private set
+    var memoryLines by mutableStateOf<List<String>>(emptyList())
+        private set
     var logLines by mutableStateOf<List<String>>(emptyList())
         private set
 
+    private val memoryListener = object : MiraMemory.Listener {
+        override fun onMemoryChanged() {
+            runOnUiThread { memoryLines = MiraMemory.viewerLines() }
+        }
+    }
+    private val miraStateListener = object : MiraState.Listener {
+        override fun onMiraStateChanged() {
+            runOnUiThread { goalRunning = MiraState.goalRunning && MiraBrain.isRunning() }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MiraBrain.init(this)
+        val memory = MiraMemory.snapshot()
+        captionStyle = memory.captionStyle
+        colorPreset = memory.colorPreset
+        memoryLines = MiraMemory.viewerLines()
+        MiraMemory.addListener(memoryListener)
+        MiraState.addListener(miraStateListener)
         tts = TextToSpeech(this, this)
         setContent { MiraScreen(this) }
     }
@@ -113,7 +136,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     listening = false
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     status = if (text.isBlank()) "I didn’t catch that. Try again?" else "Heard: $text"
-                    if (text.isNotBlank()) { onSpeechResult?.invoke(text); speak("Theek hai, $text") }
+                    if (text.isNotBlank()) onSpeechResult?.invoke(text)
                 }
                 override fun onError(error: Int) { listening = false; status = "Mic didn’t catch that — tap and try again" }
                 override fun onBeginningOfSpeech() {}
@@ -142,83 +165,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         logLines = (logLines + line).takeLast(80)
     }
 
-    fun render(target: String, effects: Set<String>) {
-        if (target != "Auto-Render") {
-            val pkg = if (target == "CapCut") CAPCUT_PACKAGE else VN_PACKAGE
-            val launch = packageManager.getLaunchIntentForPackage(pkg)
-            if (launch == null) {
-                status = "$target isn't installed. Choose Auto-Render or install the editor."
-                return
-            }
-            if (pickedReference == null && pickedClips.isEmpty()) {
-                status = "Choose a reference video first so Mira can analyze the edit plan"
-                speak("Pehle reference video select kar lo, tab main $target mein edit plan bana sakti hoon.")
-                return
-            }
-            val request = RenderRequest(
-                referenceUri = pickedReference,
-                clipUris = pickedClips.toList(),
-                audioUri = pickedAudio,
-                voiceoverUri = pickedVoiceover,
-                effects = effects.toSet(),
-                captionText = captionText,
-                captionStyle = captionStyle,
-                colorPreset = colorPreset,
-            )
-            status = "Analyzing reference for $target…"
-            addLog("Analyzing reference for $target…")
-            Thread {
-                val result = runCatching {
-                    MiraRenderer(this).analyzeOnly(request) { line ->
-                        runOnUiThread { status = line; addLog(line) }
-                    }
-                }
-                runOnUiThread {
-                    result.fold(
-                        onSuccess = { plan ->
-                            val cuts = plan.cuts.dropLast(1).map { round3(it.end) }
-                                .filter { it > 0.0 && it < plan.totalDuration - 0.05 }
-                            val autoPlan = AutomationPlan(
-                                target = target,
-                                packageName = pkg,
-                                cutCount = plan.cuts.size,
-                                beatCount = plan.beats.size,
-                                duration = plan.totalDuration,
-                                aspectRatio = plan.aspectRatio.ifBlank { "9:16" },
-                                cutTimes = cuts,
-                                beats = plan.beats,
-                                clipsToSelect = pickedClips.size.coerceAtLeast(1),
-                                summary = "$target plan: ${plan.cuts.size} cut(s) · ${plan.beats.size} beat(s) · " +
-                                    "${fmt2(plan.totalDuration)}s · ${plan.aspectRatio}",
-                            )
-                            MiraState.prepareAutomation(autoPlan)
-                            val svcIntent = Intent(this, MiraForegroundService::class.java)
-                                .setAction(MiraForegroundService.ACTION_START)
-                            ContextCompat.startForegroundService(this, svcIntent)
-                            startActivity(launch)
-                            val access = MiraAccessibilityService.instance
-                            addLog(autoPlan.summary)
-                            if (access != null) {
-                                access.startAutomation()
-                                status = autoPlan.summary + " — $target auto-editing shuru"
-                                speak("$target ka edit plan ready hai. ${plan.cuts.size} cuts aur ${plan.beats.size} beats ke saath auto-editing shuru kar rahi hoon.")
-                            } else {
-                                status = autoPlan.summary + " — Accessibility on karo taaki Mira $target controls chala sake"
-                                speak("$target ka edit plan ready hai, lekin Accessibility service on nahi hai. Settings mein MiraEdit screen assistant on karo, phir automation khud shuru ho jayegi.")
-                            }
-                        },
-                        onFailure = { err ->
-                            val msg = "Plan failed: ${err.message ?: "unknown error"}"
-                            status = msg
-                            addLog("[ANALYZE ERROR] $msg")
-                            speak("Plan nahi ban paya. $msg")
-                        },
-                    )
-                }
-            }.start()
+    fun runGoal(target: String, effects: Set<String>, goalInput: String) {
+        if (goalRunning || MiraBrain.isRunning()) {
+            status = "Ek goal already chal raha hai — pehle Stop dabao."
+            speak("Boss, ek goal already chal raha hai. Pehle stop karo, phir naya goal doon.")
             return
         }
-        if (pickedClips.isEmpty()) { status = "Choose one or more raw clips first"; speak("Pehle raw clips select kar lo"); return }
+        val goal = goalInput.trim().ifBlank { MiraBrain.defaultGoal(target) }
+        if (goalInput.isBlank()) goalText = goal
+        val memory = MiraMemory.snapshot()
         val request = RenderRequest(
             referenceUri = pickedReference,
             clipUris = pickedClips.toList(),
@@ -228,32 +183,81 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             captionText = captionText,
             captionStyle = captionStyle,
             colorPreset = colorPreset,
+            preferredStyle = memory.preferredStyle,
+            glitchLevel = memory.glitchLevel,
+            favoriteTransitions = memory.favoriteTransitions,
         )
-        status = "Preparing a safe copy for render…"
-        addLog("Preparing a safe copy for render…")
-        Thread {
-            val result = runCatching {
-                MiraRenderer(this).render(request) { line ->
-                    runOnUiThread { status = line; addLog(line) }
-                }
-            }
-            runOnUiThread {
-                result.fold(
-                    onSuccess = { uri ->
-                        val msg = "Render saved: ${uri.substringAfterLast('/')}"
-                        status = msg
-                        addLog(msg)
-                        speak("Render ready hai. Original clips safe hain.")
-                    },
-                    onFailure = { err ->
-                        val msg = "Render stopped: ${err.message ?: "unknown error"}"
-                        status = msg
-                        addLog(msg)
-                        speak("Render complete nahi hua. $msg")
-                    },
-                )
-            }
-        }.start()
+        val svcIntent = Intent(this, MiraForegroundService::class.java)
+            .setAction(MiraForegroundService.ACTION_START)
+        runCatching { ContextCompat.startForegroundService(this, svcIntent) }
+            .onFailure { addLog("[WARN] Foreground service start fail: ${it.message ?: "error"}") }
+        goalRunning = true
+        val planText = "Goal plan ready — 6 steps: Inspect → Analyze → Strategy → Execute → Verify → Report"
+        status = planText
+        addLog("[GOAL] $goal")
+        addLog(planText)
+        MiraBrain.executeGoal(
+            context = this,
+            goalText = goal,
+            targetHint = target,
+            request = request,
+            onStatus = { s -> status = s },
+            onLog = { line -> addLog(line) },
+            onFinished = { res ->
+                goalRunning = false
+                status = res.message
+                if (res.success && res.outputUri != null) addLog("Saved: ${res.outputUri}")
+                if (res.suggestions.isNotEmpty()) addLog("[POLISH] ${res.suggestions.joinToString(" | ")}")
+            },
+        )
+    }
+
+    fun handleVoicePhrase(phrase: String, target: String, effects: Set<String>) {
+        val low = phrase.lowercase(Locale.US)
+        val stopCue = Regex("""\b(stop|ruko|band|chhodo|chodo|emergency)\b""")
+        if (stopCue.containsMatchIn(low)) {
+            toggleAssistant(false)
+            status = "Mira stopped"
+            return
+        }
+        val prefCue = Regex(
+            """\b(pasand|yaad\s*rakh\w*|remember|default|hamesha|always|avoid|mat\s+use|nahi\s+pasand|band\s+(?:karo|rakho)|prefer|dislike|hate)\b""",
+        )
+        if (MiraBrain.isGoalPhrase(phrase) && !prefCue.containsMatchIn(low)) {
+            goalText = phrase
+            runGoal(target, effects, phrase)
+            return
+        }
+        val learned = MiraBrain.learnFromText(this, phrase)
+        if (learned.isNotEmpty()) {
+            val msg = learned.joinToString(" ")
+            status = msg
+            addLog("[MEMORY] $msg")
+            speak(msg)
+        } else if (MiraBrain.isGoalPhrase(phrase)) {
+            goalText = phrase
+            runGoal(target, effects, phrase)
+        } else {
+            val hint = "Samajh nahi aaya boss. Bolo: mujhe glitch zyada nahi pasand, ya CapCut mein reel bana do."
+            status = hint
+            addLog("[VOICE] $phrase → no action")
+            speak(hint)
+        }
+    }
+
+    fun refreshMemory() {
+        memoryLines = MiraMemory.viewerLines()
+    }
+
+    fun resetMemory() {
+        MiraMemory.reset()
+        val memory = MiraMemory.snapshot()
+        captionStyle = memory.captionStyle
+        colorPreset = memory.colorPreset
+        memoryLines = MiraMemory.viewerLines()
+        status = "Memory reset — sab preferences aur history clear."
+        addLog("[MEMORY] Reset complete")
+        speak("Memory reset ho gayi boss. Ab main fresh start karungi.")
     }
     fun toggleAssistant(active: Boolean) {
         if (active && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -265,14 +269,26 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
     private fun launchAssistant(active: Boolean) {
         val intent = Intent(this, MiraForegroundService::class.java).setAction(if (active) MiraForegroundService.ACTION_START else MiraForegroundService.ACTION_STOP)
-        if (active) ContextCompat.startForegroundService(this, intent) else startService(intent)
+        if (active) {
+            ContextCompat.startForegroundService(this, intent)
+        } else {
+            MiraBrain.cancelActive()
+            goalRunning = false
+            runCatching { startService(intent) }
+        }
         status = if (active) "Mira is active. Editing waits for your choice." else "Mira stopped"
         if (active) speak("Main ready hoon. Tumhare control mein.")
     }
     fun openOverlaySettings() { if (!Settings.canDrawOverlays(this)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
     fun openAccessibilitySettings() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
 
-    override fun onDestroy() { speechRecognizer?.destroy(); tts?.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        MiraMemory.removeListener(memoryListener)
+        MiraState.removeListener(miraStateListener)
+        speechRecognizer?.destroy()
+        tts?.shutdown()
+        super.onDestroy()
+    }
 }
 
 private val Backdrop = Color(0xFF080B13)
@@ -282,9 +298,16 @@ private val Lavender = Color(0xFF9B83FF)
 
 @Composable
 private fun MiraScreen(activity: MainActivity) {
+    val initialMemory = remember { MiraMemory.snapshot() }
     var active by remember { mutableStateOf(false) }
-    var target by remember { mutableStateOf("Auto-Render") }
-    val effects = remember { mutableStateListOf(*FX_NAMES.toTypedArray()) }
+    var target by remember { mutableStateOf(initialMemory.defaultTarget) }
+    val effects = remember {
+        mutableStateListOf<String>().apply {
+            FX_NAMES.forEach { fx -> if (fx !in initialMemory.dislikedEffects) add(fx) }
+        }
+    }
+    var showMemory by remember { mutableStateOf(false) }
+    var resetArmed by remember { mutableStateOf(false) }
     val status = activity.status
     val pulse by rememberInfiniteTransition(label = "orb").animateFloat(0.85f, 1.08f,
         infiniteRepeatable(tween(1150, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "pulse")
@@ -328,7 +351,7 @@ private fun MiraScreen(activity: MainActivity) {
                     Text(if (active) "■   STOP ASSISTANT" else "✦   START ASSISTANT", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 }
                 Spacer(Modifier.height(12.dp))
-                OutlinedButton(onClick = { activity.beginListening { phrase -> if (phrase.contains("stop", true) || phrase.contains("ruko", true)) activity.toggleAssistant(false) } }, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(15.dp), border = BorderStroke(1.dp, Color(0xFF344255))) {
+                OutlinedButton(onClick = { activity.beginListening { phrase -> activity.handleVoicePhrase(phrase, target, effects.toSet()) } }, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(15.dp), border = BorderStroke(1.dp, Color(0xFF344255))) {
                     Text("🎙  Tap to speak in Hinglish", color = Color.White)
                 }
                 Spacer(Modifier.height(24.dp))
@@ -346,7 +369,7 @@ private fun MiraScreen(activity: MainActivity) {
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("CapCut", "VN", "Auto-Render").forEach { option ->
-                        FilterChip(selected = target == option, onClick = { target = option }, label = { Text(option, fontSize = 12.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
+                        FilterChip(selected = target == option, onClick = { target = option; MiraMemory.setDefaultTarget(option) }, label = { Text(option, fontSize = 12.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
                     }
                 }
                 if (target != "Auto-Render") {
@@ -391,7 +414,7 @@ private fun MiraScreen(activity: MainActivity) {
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("reels", "neon", "clean").forEach { style ->
-                            FilterChip(selected = activity.captionStyle == style, onClick = { activity.captionStyle = style }, label = { Text(style, fontSize = 11.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
+                            FilterChip(selected = activity.captionStyle == style, onClick = { activity.captionStyle = style; MiraMemory.setCaptionStyle(style) }, label = { Text(style, fontSize = 11.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
                         }
                     }
                 }
@@ -405,17 +428,112 @@ private fun MiraScreen(activity: MainActivity) {
                             "cinematic_teal_orange" to "Teal-Orange",
                             "warm_film" to "Warm Film",
                         ).forEach { (preset, label) ->
-                            FilterChip(selected = activity.colorPreset == preset, onClick = { activity.colorPreset = preset }, label = { Text(label, fontSize = 11.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
+                            FilterChip(selected = activity.colorPreset == preset, onClick = { activity.colorPreset = preset; MiraMemory.setColorPreset(preset) }, label = { Text(label, fontSize = 11.sp) }, colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Neon, selectedLabelColor = Color.Black))
                         }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
                 Text("FFmpegKit renders real beat-synced cuts, speed ramps, beat zoom/shake, xfade transitions, colour match, animated .ass captions, procedural SFX and voiceover ducking locally.", color = Color(0xFF8E9AAA), fontSize = 10.sp, lineHeight = 14.sp)
                 Spacer(Modifier.height(18.dp))
-                Button(onClick = { activity.render(target, effects.toSet()) }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = Lavender, contentColor = Color.White)) {
-                    Text(if (target == "Auto-Render") "✦   RENDER A SAFE COPY" else "↗   OPEN $target", fontWeight = FontWeight.Bold, letterSpacing = .8.sp)
+                SectionTitle("MIRA GOAL")
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = activity.goalText,
+                    onValueChange = { activity.goalText = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("High-level goal (Hinglish ya English)", fontSize = 10.sp) },
+                    placeholder = { Text("e.g. Is reel jaisa viral cinematic edit bana do", fontSize = 12.sp, color = Color(0xFF6F7C90)) },
+                    minLines = 2,
+                    maxLines = 4,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedLabelColor = Neon,
+                        unfocusedLabelColor = Color(0xFF91A0B5),
+                        focusedBorderColor = Neon,
+                        unfocusedBorderColor = Color(0xFF344255),
+                        cursorColor = Neon,
+                    ),
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { activity.goalText = MiraBrain.defaultGoal(target) }) { Text("Use default goal", fontSize = 11.sp) }
+                    Text("Plan → Execute → Verify", color = Color(0xFF8E9AAA), fontSize = 10.sp)
                 }
-        if (target != "Auto-Render") Text("Mira will open $target and run the Observe → Plan → Act → Verify editing loop using your analyzed edit plan.", color = Color(0xFF9AA7BA), fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = { activity.runGoal(target, effects.toSet(), activity.goalText) },
+                    enabled = !activity.goalRunning,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Lavender,
+                        contentColor = Color.White,
+                        disabledContainerColor = Color(0xFF2D2A45),
+                        disabledContentColor = Color(0xFFB8B2D9),
+                    ),
+                ) {
+                    Text(
+                        if (activity.goalRunning) "MIRA GOAL CHAL RAHA HAI…" else "✦   RUN GOAL",
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = .8.sp,
+                    )
+                }
+                if (target != "Auto-Render") Text("Mira will open $target and run the Observe → Plan → Act → Verify editing loop using your analyzed edit plan. CapCut/VN auto-edit pauses at Pro/paywall screens; final export stays in your hands.", color = Color(0xFF9AA7BA), fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(top = 8.dp))
+                Spacer(Modifier.height(18.dp))
+                SectionTitle("MIRA MEMORY")
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { activity.refreshMemory(); showMemory = !showMemory },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(1.dp, Color(0xFF344255)),
+                    ) { Text(if (showMemory) "Hide Memory" else "What Mira Remembers", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            if (!resetArmed) {
+                                resetArmed = true
+                            } else {
+                                resetArmed = false
+                                target = "Auto-Render"
+                                activity.captionStyle = "reels"
+                                activity.colorPreset = "auto"
+                                effects.clear()
+                                effects.addAll(FX_NAMES)
+                                activity.resetMemory()
+                                showMemory = true
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(1.dp, if (resetArmed) Color(0xFFFF6483) else Color(0xFF344255)),
+                    ) {
+                        Text(
+                            if (resetArmed) "Tap again: Reset" else "Reset Memory",
+                            color = if (resetArmed) Color(0xFFFF8097) else Color.White,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                if (resetArmed) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Confirm karne ke liye \"Tap again: Reset\" dabao. Sab preferences aur history delete ho jayegi — original media safe rahega.", color = Color(0xFFFFB4C2), fontSize = 10.sp, lineHeight = 14.sp)
+                }
+                if (showMemory) {
+                    Spacer(Modifier.height(8.dp))
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFF0C1422)).padding(12.dp)) {
+                        Text("WHAT MIRA REMEMBERS", color = Neon, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                        Spacer(Modifier.height(6.dp))
+                        if (activity.memoryLines.isEmpty()) {
+                            Text("Kuch bhi remember nahi hai abhi.", color = Color(0xFFBFD0E2), fontSize = 11.sp)
+                        } else {
+                            activity.memoryLines.forEach { line ->
+                                Text(line, color = Color(0xFFBFD0E2), fontSize = 11.sp, lineHeight = 16.sp, modifier = Modifier.padding(bottom = 3.dp))
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(18.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { activity.openOverlaySettings() }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(13.dp), border = BorderStroke(1.dp, Color(0xFF344255))) { Text("Overlay bubble", fontSize = 11.sp) }

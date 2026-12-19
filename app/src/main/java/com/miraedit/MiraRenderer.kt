@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -21,6 +22,51 @@ data class RenderRequest(
     val captionText: String = "",
     val captionStyle: String = "reels",
     val colorPreset: String = "auto",
+    // Long-term memory overrides; defaults pull from MiraMemory.
+    val preferredStyle: String = "",
+    val glitchLevel: Double = -1.0,
+    val favoriteTransitions: List<String> = emptyList(),
+)
+
+data class MediaInspection(
+    val clips: List<MediaInfo>,
+    val usableClipUris: List<Uri>,
+    val reference: MediaInfo?,
+    val sourceColorStats: Map<String, Double>?,
+    val totalClipDuration: Double,
+    val warnings: List<String>,
+)
+
+data class OutputVerification(
+    val ok: Boolean,
+    val outputUri: String,
+    val durationSeconds: Double,
+    val sizeBytes: Long,
+    val hasVideo: Boolean,
+    val hasAudio: Boolean,
+    val width: Int,
+    val height: Int,
+    val error: String = "",
+)
+
+data class RenderOutcome(
+    val outputUri: String,
+    val durationSeconds: Double,
+    val width: Int,
+    val height: Int,
+    val fps: Double,
+    val hasVideo: Boolean,
+    val hasAudio: Boolean,
+    val videoCodec: String?,
+    val audioCodec: String?,
+    val sizeBytes: Long,
+    val cuts: Int,
+    val beats: Int,
+    val plannedDuration: Double,
+    val segments: Int,
+    val effectsUsed: List<String>,
+    val selfFixes: List<String>,
+    val retryUsed: Boolean,
 )
 
 /**
@@ -30,22 +76,109 @@ data class RenderRequest(
  * Hinglish captions, procedural SFX, voiceover ducking and audio mastering.
  *
  * Source URIs are only read and copied into the app cache; originals are never
- * modified. The new video is published to Movies/MiraEdit.
+ * modified. The new video is published to Movies/MiraEdit. Render failures are
+ * surfaced (never silently replaced by an unchanged clip) and the agent core
+ * gets one self-correcting retry with a safer filter set before giving up.
  */
 class MiraRenderer(private val context: Context) {
 
-    fun render(request: RenderRequest, onLog: (String) -> Unit = {}): String {
+    fun render(request: RenderRequest, onLog: (String) -> Unit = {}): String =
+        renderDetailed(request, onLog).outputUri
+
+    /** Inspect selected media (copies only into cache; originals are never modified). */
+    fun inspectMedia(request: RenderRequest, onLog: (String) -> Unit = {}): MediaInspection {
+        val tempFiles = mutableListOf<File>()
+        try {
+            val stamp = System.currentTimeMillis()
+            val clips = mutableListOf<MediaInfo>()
+            val usableUris = mutableListOf<Uri>()
+            val usableFiles = mutableListOf<File>()
+            request.clipUris.forEachIndexed { index, uri ->
+                val file = runCatching { copyUri(uri, "mira_inspect_clip_${index}_$stamp.mp4") }.getOrNull()
+                if (file == null) {
+                    onLog("[INSPECT] Raw clip ${index + 1} copy nahi hua — skip")
+                    return@forEachIndexed
+                }
+                tempFiles.add(file)
+                val info = runCatching { probeMedia(file.path) }.getOrNull()
+                if (info != null && info.hasVideo && info.duration > 0.05) {
+                    clips.add(info)
+                    usableUris.add(uri)
+                    usableFiles.add(file)
+                } else {
+                    onLog("[INSPECT] Raw clip ${index + 1} mein readable video stream nahi mila — skip")
+                }
+            }
+            var reference: MediaInfo? = null
+            val refUri = request.referenceUri
+            if (refUri != null) {
+                val refFile = runCatching { copyUri(refUri, "mira_inspect_ref_$stamp.mp4") }.getOrNull()
+                if (refFile != null) {
+                    tempFiles.add(refFile)
+                    val info = runCatching { probeMedia(refFile.path) }.getOrNull()
+                    if (info != null && info.hasVideo && info.duration > 0.05) {
+                        reference = info
+                    } else {
+                        onLog("[INSPECT] Reference readable nahi hai — raw clips fallback use hoga")
+                    }
+                } else {
+                    onLog("[INSPECT] Reference copy nahi hua — raw clips fallback use hoga")
+                }
+            }
+            val sourceColorStats = if (usableFiles.isNotEmpty()) {
+                runCatching { ProFx.extractColorStats(usableFiles.first().path, context.cacheDir) }
+                    .onFailure { e -> onLog("[INSPECT] Source colour stats skip: ${e.message ?: "error"}") }
+                    .getOrNull()
+            } else {
+                null
+            }
+            val totalClipDuration = round3(clips.sumOf { it.duration })
+            val warnings = mutableListOf<String>()
+            if (clips.isEmpty()) warnings.add("Koi readable raw clip nahi mila")
+            if (request.clipUris.isNotEmpty() && clips.size < request.clipUris.size) {
+                warnings.add("${request.clipUris.size - clips.size} clip(s) readable nahi thi")
+            }
+            if (reference == null) warnings.add("Reference video select nahi hai")
+            if (clips.size == 1) warnings.add("Sirf 1 clip selected hai")
+            onLog(
+                "[INSPECT] ${clips.size} usable clip(s) · ${fmt2(totalClipDuration)}s" +
+                    (reference?.let { " · reference ${fmt2(it.duration)}s (${it.aspectRatio})" } ?: " · no reference"),
+            )
+            return MediaInspection(
+                clips = clips,
+                usableClipUris = usableUris,
+                reference = reference,
+                sourceColorStats = sourceColorStats,
+                totalClipDuration = totalClipDuration,
+                warnings = warnings,
+            )
+        } finally {
+            for (file in tempFiles) runCatching { file.delete() }
+        }
+    }
+
+    fun renderDetailed(
+        request: RenderRequest,
+        onLog: (String) -> Unit = {},
+        prebuiltPlan: EditPlan? = null,
+    ): RenderOutcome {
         if (request.clipUris.isEmpty()) throw MediaException("Choose one or more raw clips first.")
+        MiraMemory.init(context)
         val tempFiles = mutableListOf<File>()
         val cleanupPaths = mutableListOf<String>()
-        var output: File? = null
+        val renderedFiles = mutableListOf<File>()
+        val selfFixes = mutableListOf<String>()
         try {
             val stamp = System.currentTimeMillis()
             val clipFiles = request.clipUris.mapIndexed { index, uri ->
                 copyUri(uri, "mira_source_${index}_$stamp.mp4").also { tempFiles.add(it) }
             }
-            val referenceFile = request.referenceUri?.let { uri ->
-                copyUri(uri, "mira_reference_$stamp.mp4").also { tempFiles.add(it) }
+            val referenceFile = if (prebuiltPlan == null) {
+                request.referenceUri?.let { uri ->
+                    copyUri(uri, "mira_reference_$stamp.mp4").also { tempFiles.add(it) }
+                }
+            } else {
+                null
             }
             val audioFile = request.audioUri?.let { uri ->
                 copyUri(uri, "mira_audio_$stamp.dat").also { tempFiles.add(it) }
@@ -62,18 +195,68 @@ class MiraRenderer(private val context: Context) {
                 info
             }
 
-            val plan: EditPlan = if (referenceFile != null) {
+            var plan: EditPlan = if (prebuiltPlan != null) {
+                onLog("Using analyzed edit plan (cuts/beats/color ready)…")
+                prebuiltPlan
+            } else if (referenceFile != null) {
                 onLog("Analyzing reference video…")
-                Analyzer.analyzeReference(
-                    referencePath = referenceFile.path,
-                    tempDir = context.cacheDir,
-                    audioPath = audioFile?.path,
-                    sceneThreshold = Analyzer.SCENE_THRESHOLD,
-                    log = onLog,
-                )
+                val firstAttempt = runCatching {
+                    Analyzer.analyzeReference(
+                        referencePath = referenceFile.path,
+                        tempDir = context.cacheDir,
+                        audioPath = audioFile?.path,
+                        sceneThreshold = Analyzer.SCENE_THRESHOLD,
+                        log = onLog,
+                    )
+                }
+                if (firstAttempt.isSuccess) {
+                    var p = firstAttempt.getOrThrow()
+                    if (p.cuts.size <= 1 && p.totalDuration >= 3.5) {
+                        val lowerThreshold = 0.20
+                        onLog(
+                            "[SELF-CRITIQUE] Sirf ${p.cuts.size} cut mila (threshold ${fmt2(Analyzer.SCENE_THRESHOLD)}) — " +
+                                "scene threshold ${fmt2(lowerThreshold)} karke ek baar retry…",
+                        )
+                        val retryPlan = runCatching {
+                            Analyzer.analyzeReference(
+                                referencePath = referenceFile.path,
+                                tempDir = context.cacheDir,
+                                audioPath = audioFile?.path,
+                                sceneThreshold = lowerThreshold,
+                                log = onLog,
+                            )
+                        }.getOrNull()
+                        if (retryPlan != null && retryPlan.cuts.size > p.cuts.size) {
+                            val note = "Scene threshold ${fmt2(Analyzer.SCENE_THRESHOLD)} → ${fmt2(lowerThreshold)}: " +
+                                "cuts ${p.cuts.size} → ${retryPlan.cuts.size}"
+                            onLog("[SELF-CRITIQUE] Fixed: $note")
+                            selfFixes.add(note)
+                            p = retryPlan
+                        } else {
+                            val note = "Scene cuts kam the — beat/equal-grid split fallback use kiya"
+                            onLog("[SELF-CRITIQUE] $note")
+                            selfFixes.add(note)
+                        }
+                    }
+                    p
+                } else {
+                    val err = firstAttempt.exceptionOrNull()?.message ?: "unknown error"
+                    val note = "Reference analysis fail hui ($err) — raw clips fallback plan se retry"
+                    onLog("[SELF-CRITIQUE] $note")
+                    selfFixes.add(note)
+                    buildFallbackPlan(clipInfos, audioFile?.path)
+                }
             } else {
                 onLog("No reference selected; building a plan from raw clips…")
                 buildFallbackPlan(clipInfos, audioFile?.path)
+            }
+
+            if (plan.cuts.size <= 1) {
+                if (plan.beats.size > 1) {
+                    onLog("[PLAN] Single/zero scene cut — ${plan.beats.size} beat-grid points par split fallback active")
+                } else {
+                    onLog("[PLAN] Single/zero scene cut — equal-grid split fallback active")
+                }
             }
             onLog(
                 "[PLAN] Detected cuts: ${plan.cuts.size} · beats: ${plan.beats.size} · " +
@@ -85,13 +268,21 @@ class MiraRenderer(private val context: Context) {
                 onLog("[ANALYZE] Source colour stats skipped: ${e.message ?: "error"}")
             }.getOrNull()
 
-            val fx = FxOptions(
+            val memory = MiraMemory.snapshot()
+            val style = request.preferredStyle.ifBlank { memory.preferredStyle }
+            val favorites = if (request.favoriteTransitions.isNotEmpty()) request.favoriteTransitions else memory.favoriteTransitions
+            val glitchLevel = clamp(
+                if (request.glitchLevel >= 0.0) request.glitchLevel else memory.glitchLevel,
+                0.0,
+                1.0,
+            )
+            val baseFx = FxOptions(
                 speedRamp = "Speed Ramp" in request.effects,
-                speedRampStrength = 0.34,
+                speedRampStrength = if (style == "fast") 0.42 else 0.26,
                 shakeZoom = "Beat Zoom" in request.effects,
                 zoom = true,
                 transitions = "Transitions" in request.effects,
-                transitionDuration = 0.16,
+                transitionDuration = if (style == "fast") 0.12 else 0.20,
                 colorMatch = "Color Match" in request.effects,
                 colorPreset = ProFx.normalizeColorPreset(request.colorPreset),
                 autoCaptions = "Auto Captions" in request.effects,
@@ -104,82 +295,216 @@ class MiraRenderer(private val context: Context) {
                 sourceColorStats = sourceColorStats,
                 sfxDir = File(context.filesDir, "sfx").absolutePath,
                 seed = 0,
+                glitchLevel = glitchLevel,
+                favoriteTransitions = favorites,
+                style = style,
             )
 
-            val renderPlan = FFmpegDriver.buildRenderPlan(
-                editPlan = plan,
-                clips = clipInfos,
-                audioPath = audioFile?.path,
-                zoom = true,
-                snapToBeats = true,
-                snapWindow = FFmpegDriver.SNAP_WINDOW_DEFAULT,
-                longSide = 1920,
-                fps = 30,
-                fx = fx,
-            )
-            val proActive = ProFx.fxActive(renderPlan.fx)
-            val activeNames = ProFx.describeFx(renderPlan.fx)
-            onLog(
-                "[PLAN] Timeline: ${renderPlan.segments.size} segment(s) · ${renderPlan.shots.size} shot(s) · " +
-                    "${renderPlan.snappedCuts} beat-snapped cut(s) across ${fmt2(renderPlan.duration)}s",
-            )
-            onLog(
-                "Rendering ${fmt2(renderPlan.duration)}s at ${renderPlan.width}x${renderPlan.height} " +
-                    "(${renderPlan.segments.size} segment(s)" +
-                    (if (activeNames.isNotEmpty()) ", FX: ${activeNames.joinToString(", ")}" else "") + ")…",
-            )
-
-            val renderedOutput = File(context.cacheDir, "mira_render_$stamp.mp4")
-            output = renderedOutput
-            if (proActive) {
-                cleanupPaths.addAll(FFmpegDriver.prepareProAssets(renderPlan, context.cacheDir, onLog))
-            }
-
-            val args = FFmpegDriver.buildFfmpegCommand(renderPlan, renderedOutput.absolutePath)
-            val filterIndex = args.indexOf("-filter_complex")
-            val graph = if (filterIndex >= 0) args.getOrNull(filterIndex + 1).orEmpty() else ""
-            if (proActive && renderPlan.segments.size >= 2) {
-                val xfadeCount = Regex("xfade=transition=").findAll(graph).count()
-                onLog(
-                    "[PLAN] Graph check: xfade=$xfadeCount · offset=${graph.contains(":offset=")} · " +
-                        "timebase=${graph.contains("settb=AVTB")} · yuv420p=${graph.contains("format=yuv420p")} · " +
-                        "colorbalance=${graph.contains("colorbalance=")}",
+            var currentFx = baseFx
+            var retryUsed = false
+            var renderedOutput: File? = null
+            var finalRenderPlan: RenderPlan? = null
+            var attempt = 0
+            while (true) {
+                attempt++
+                val renderPlan = FFmpegDriver.buildRenderPlan(
+                    editPlan = plan,
+                    clips = clipInfos,
+                    audioPath = audioFile?.path,
+                    zoom = true,
+                    snapToBeats = true,
+                    snapWindow = FFmpegDriver.SNAP_WINDOW_DEFAULT,
+                    longSide = 1920,
+                    fps = 30,
+                    fx = currentFx,
                 )
-            }
-            val session = FFmpegKit.executeWithArguments(args.toTypedArray())
-            val success = ReturnCode.isSuccess(session.returnCode) && renderedOutput.isFile && renderedOutput.length() > 0L
-            if (!success) {
-                // Never silently fall back to an unchanged clip + music copy. Surface the real FFmpeg error.
+                val proActive = ProFx.fxActive(renderPlan.fx)
+                val activeNames = ProFx.describeFx(renderPlan.fx)
+                if (attempt == 1) {
+                    onLog(
+                        "[PLAN] Timeline: ${renderPlan.segments.size} segment(s) · ${renderPlan.shots.size} shot(s) · " +
+                            "${renderPlan.snappedCuts} beat-snapped cut(s) across ${fmt2(renderPlan.duration)}s",
+                    )
+                }
+                onLog(
+                    "Rendering ${fmt2(renderPlan.duration)}s at ${renderPlan.width}x${renderPlan.height} " +
+                        "(${renderPlan.segments.size} segment(s)" +
+                        (if (activeNames.isNotEmpty()) ", FX: ${activeNames.joinToString(", ")}" else "") +
+                        (if (attempt > 1) ", retry attempt $attempt" else "") + ")…",
+                )
+
+                val attemptOutput = File(context.cacheDir, "mira_render_${stamp}_a$attempt.mp4")
+                renderedFiles.add(attemptOutput)
+                if (proActive) {
+                    cleanupPaths.addAll(FFmpegDriver.prepareProAssets(renderPlan, context.cacheDir, onLog))
+                }
+                val args = FFmpegDriver.buildFfmpegCommand(renderPlan, attemptOutput.absolutePath)
+                val filterIndex = args.indexOf("-filter_complex")
+                val graph = if (filterIndex >= 0) args.getOrNull(filterIndex + 1).orEmpty() else ""
+                if (proActive && renderPlan.segments.size >= 2) {
+                    val xfadeCount = Regex("xfade=transition=").findAll(graph).count()
+                    onLog(
+                        "[PLAN] Graph check: xfade=$xfadeCount · offset=${graph.contains(":offset=")} · " +
+                            "timebase=${graph.contains("settb=AVTB")} · yuv420p=${graph.contains("format=yuv420p")} · " +
+                            "colorbalance=${graph.contains("colorbalance=")}",
+                    )
+                }
+                val session = FFmpegKit.executeWithArguments(args.toTypedArray())
+                val success = ReturnCode.isSuccess(session.returnCode) &&
+                    attemptOutput.isFile && attemptOutput.length() > 0L
+                if (success) {
+                    renderedOutput = attemptOutput
+                    finalRenderPlan = renderPlan
+                    break
+                }
                 val detail = ((session.allLogsAsString ?: "") + "\n" + (session.failStackTrace ?: ""))
                     .trim().lines().filter { it.isNotBlank() }.takeLast(10).joinToString(" | ")
-                val message = "[FFMPEG ERROR] " + detail.ifBlank { "FFmpeg render failed (exit ${session.returnCode ?: "unknown"})" }
+                val message = "[FFMPEG ERROR] " + detail.ifBlank {
+                    "FFmpeg render failed (exit ${session.returnCode ?: "unknown"})"
+                }
                 onLog(message)
+                if (!retryUsed) {
+                    retryUsed = true
+                    val fallbackFx = buildFallbackFx(currentFx)
+                    val changed = describeFxChanges(currentFx, fallbackFx)
+                    val note = "FFmpeg filter fail hua — $changed ke saath fallback filter retry"
+                    onLog("[SELF-CRITIQUE] $note")
+                    selfFixes.add(note)
+                    currentFx = fallbackFx
+                    continue
+                }
                 throw MediaException(message)
             }
 
-            // Verify before publishing.
-            val info = probeMedia(renderedOutput.path)
+            val output = renderedOutput ?: throw MediaException("FFmpeg render produced no output.")
+            val finalPlan = finalRenderPlan ?: throw MediaException("FFmpeg render plan missing.")
+            val info = probeMedia(output.path)
             if (!info.hasVideo) throw MediaException("Rendered file has no video stream.")
             if (!info.hasAudio) throw MediaException("Rendered file has no audio stream.")
-            if (abs(info.duration - renderPlan.duration) > 0.9) {
+            if (abs(info.duration - finalPlan.duration) > 0.9) {
                 throw MediaException(
-                    "Rendered duration ${fmt2(info.duration)}s differs from planned ${fmt2(renderPlan.duration)}s.",
+                    "Rendered duration ${fmt2(info.duration)}s differs from planned ${fmt2(finalPlan.duration)}s.",
                 )
+            }
+            val sizeBytes = output.length()
+            if (sizeBytes <= 1024L) {
+                throw MediaException("Rendered file is suspiciously small (${sizeBytes} bytes).")
             }
             onLog(
                 "Render complete: ${fmt2(info.duration)}s · ${info.displayWidth}x${info.displayHeight} · " +
-                    "${String.format(java.util.Locale.US, "%.1f", info.fps)}fps · audio ${info.audioCodec ?: "aac"}",
+                    "${String.format(Locale.US, "%.1f", info.fps)}fps · ${formatMb(sizeBytes)} MB · " +
+                    "audio ${info.audioCodec ?: "aac"}",
             )
-            return publish(renderedOutput)
+            val published = publish(output)
+            return RenderOutcome(
+                outputUri = published,
+                durationSeconds = info.duration,
+                width = info.displayWidth,
+                height = info.displayHeight,
+                fps = info.fps,
+                hasVideo = info.hasVideo,
+                hasAudio = info.hasAudio,
+                videoCodec = info.videoCodec,
+                audioCodec = info.audioCodec,
+                sizeBytes = sizeBytes,
+                cuts = plan.cuts.size,
+                beats = plan.beats.size,
+                plannedDuration = finalPlan.duration,
+                segments = finalPlan.segments.size,
+                effectsUsed = ProFx.describeFx(finalPlan.fx),
+                selfFixes = selfFixes.distinct(),
+                retryUsed = retryUsed,
+            )
         } finally {
-            output?.let { runCatching { it.delete() } }
+            for (file in renderedFiles) runCatching { file.delete() }
             for (path in cleanupPaths) runCatching { File(path).delete() }
             for (file in tempFiles) runCatching { file.delete() }
         }
     }
 
+    private fun buildFallbackFx(fx: FxOptions): FxOptions {
+        if (fx.autoCaptions || fx.sfx) {
+            val base = fx.copy(autoCaptions = false, sfx = false)
+            return if (ProFx.fxActive(base)) base else base.copy(shakeZoom = true, colorMatch = true, zoom = true)
+        }
+        if (fx.transitions || fx.speedRamp) {
+            val base = fx.copy(transitions = false, speedRamp = false)
+            return if (ProFx.fxActive(base)) base else base.copy(shakeZoom = true, colorMatch = true, zoom = true)
+        }
+        if (fx.colorMatch) return fx.copy(colorMatch = false, shakeZoom = true, zoom = true)
+        return fx.copy(shakeZoom = true, colorMatch = true, zoom = true)
+    }
+
+    private fun describeFxChanges(before: FxOptions, after: FxOptions): String {
+        val removed = mutableListOf<String>()
+        if (before.autoCaptions && !after.autoCaptions) removed.add("captions")
+        if (before.sfx && !after.sfx) removed.add("SFX")
+        if (before.transitions && !after.transitions) removed.add("transitions")
+        if (before.speedRamp && !after.speedRamp) removed.add("speed ramp")
+        if (before.colorMatch && !after.colorMatch) removed.add("color match")
+        val added = mutableListOf<String>()
+        if (!before.shakeZoom && after.shakeZoom) added.add("beat zoom")
+        if (!before.colorMatch && after.colorMatch) added.add("color match")
+        val parts = mutableListOf<String>()
+        if (removed.isNotEmpty()) parts.add("${removed.joinToString(", ")} disable")
+        if (added.isNotEmpty()) parts.add("${added.joinToString(", ")} enable")
+        return parts.joinToString(" + ").ifBlank { "stable fallback filter" }
+    }
+
+    /** Re-open the published MP4 through the content resolver and probe duration, streams and size. */
+    fun verifyPublished(uriString: String): OutputVerification {
+        var temp: File? = null
+        return try {
+            val uri = Uri.parse(uriString)
+            val file = copyUri(uri, "mira_verify_${System.currentTimeMillis()}.mp4")
+            temp = file
+            val size = file.length()
+            if (size <= 0L) {
+                return OutputVerification(false, uriString, 0.0, size, false, false, 0, 0, "Output file is empty")
+            }
+            val info = probeMedia(file.path)
+            val error = when {
+                !info.hasVideo -> "Output has no video stream"
+                !info.hasAudio -> "Output has no audio stream"
+                info.duration <= 0.05 -> "Output duration invalid (${fmt2(info.duration)}s)"
+                size <= 1024L -> "Output file is too small ($size bytes)"
+                info.displayWidth <= 0 || info.displayHeight <= 0 -> "Output dimensions invalid"
+                else -> ""
+            }
+            OutputVerification(
+                ok = error.isEmpty(),
+                outputUri = uriString,
+                durationSeconds = info.duration,
+                sizeBytes = size,
+                hasVideo = info.hasVideo,
+                hasAudio = info.hasAudio,
+                width = info.displayWidth,
+                height = info.displayHeight,
+                error = error,
+            )
+        } catch (e: Exception) {
+            OutputVerification(
+                ok = false,
+                outputUri = uriString,
+                durationSeconds = 0.0,
+                sizeBytes = 0L,
+                hasVideo = false,
+                hasAudio = false,
+                width = 0,
+                height = 0,
+                error = "Output probe failed: ${e.message ?: "unknown error"}",
+            )
+        } finally {
+            temp?.let { runCatching { it.delete() } }
+        }
+    }
+
     /** Analyze the reference (or raw clips as fallback) to build the edit plan for CapCut/VN automation. */
-    fun analyzeOnly(request: RenderRequest, onLog: (String) -> Unit = {}): EditPlan {
+    fun analyzeOnly(
+        request: RenderRequest,
+        onLog: (String) -> Unit = {},
+        sceneThreshold: Double = Analyzer.SCENE_THRESHOLD,
+    ): EditPlan {
         val tempFiles = mutableListOf<File>()
         try {
             val stamp = System.currentTimeMillis()
@@ -204,7 +529,7 @@ class MiraRenderer(private val context: Context) {
                     referencePath = referenceFile.path,
                     tempDir = context.cacheDir,
                     audioPath = audioFile?.path,
-                    sceneThreshold = Analyzer.SCENE_THRESHOLD,
+                    sceneThreshold = sceneThreshold,
                     log = onLog,
                 )
             } else {
@@ -241,8 +566,12 @@ class MiraRenderer(private val context: Context) {
             if (duration > 0.05) cuts.add(Cut(start, end, duration))
         }
         if (cuts.isEmpty()) cuts.add(Cut(0.0, total, total))
-        val beatSource = audioPath ?: clips.first().path
-        val beatData = runCatching { BeatDetector.detectBeats(beatSource, context.cacheDir) }.getOrDefault(BeatResult())
+        val beatSource = audioPath ?: creditsFirstPath(clips)
+        val beatData = if (beatSource != null) {
+            runCatching { BeatDetector.detectBeats(beatSource, context.cacheDir) }.getOrDefault(BeatResult())
+        } else {
+            BeatResult()
+        }
         val beats = Analyzer.clampBeatList(beatData.beats, total)
         val first = clips.first()
         val aspect = if (first.aspectRatio != "unknown") first.aspectRatio else "9:16"
@@ -269,6 +598,8 @@ class MiraRenderer(private val context: Context) {
             },
         )
     }
+
+    private fun creditsFirstPath(clips: List<MediaInfo>): String? = clips.firstOrNull()?.path
 
     private fun publish(rendered: File): String {
         val name = "MiraEdit_${System.currentTimeMillis()}.mp4"

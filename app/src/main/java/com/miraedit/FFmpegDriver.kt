@@ -693,16 +693,20 @@ object FFmpegDriver {
 
         // Glitch bursts + captions -> [vout]
         val vtail = mutableListOf<String>()
-        val glitchCuts = resolveGlitchCuts(usedTrans).ifEmpty {
-            // Short edits (e.g. a single clip split in two) still get one visible glitch burst
-            // even when the only transition is a flash.
-            if (useXfade && total >= 0.8) {
-                val candidates = beats.filter { it > 0.25 && it < total - 0.25 }
-                val at = candidates.getOrNull(candidates.size / 2) ?: (total / 2.0)
-                listOf(round3(at))
-            } else {
-                emptyList()
+        val glitchCuts = if (fx.glitchLevel > 0.05) {
+            resolveGlitchCuts(usedTrans).ifEmpty {
+                // Short edits (e.g. a single clip split in two) still get one visible glitch burst
+                // even when the only transition is a flash — unless memory lowered/disabled glitch.
+                if (fx.glitchLevel > 0.45 && useXfade && total >= 0.8) {
+                    val candidates = beats.filter { it > 0.25 && it < total - 0.25 }
+                    val at = candidates.getOrNull(candidates.size / 2) ?: (total / 2.0)
+                    listOf(round3(at))
+                } else {
+                    emptyList()
+                }
             }
+        } else {
+            emptyList()
         }
         if (glitchCuts.isNotEmpty()) {
             val enabled = glitchCuts.joinToString("+") { t ->

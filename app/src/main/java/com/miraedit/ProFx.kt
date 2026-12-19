@@ -43,6 +43,10 @@ data class FxOptions(
     var beats: List<Double> = emptyList(),
     var beatDrops: List<Double> = emptyList(),
     var seed: Int = 0,
+    // Long-term memory driven creative preferences.
+    var glitchLevel: Double = 1.0,
+    var favoriteTransitions: List<String> = emptyList(),
+    var style: String = "cinematic",
     // Outputs filled by the command builder for logs / inspection.
     var colorGrade: String = "none",
     var transitionsPlan: List<Map<String, Any?>> = emptyList(),
@@ -217,6 +221,9 @@ object ProFx {
             colorStats = asStats(source["color_stats"]),
             sourceColorStats = asStats(source["source_color_stats"]),
             sfxDir = source["sfx_dir"]?.toString(),
+            glitchLevel = asFloat(source["glitch_level"], 1.0, 0.0, 1.0),
+            favoriteTransitions = (source["favorite_transitions"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList(),
+            style = source["style"]?.toString() ?: "cinematic",
         )
     }
 
@@ -397,6 +404,33 @@ object ProFx {
         return Random(hash)
     }
 
+    private fun favoriteTransitionKinds(favorites: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        for (raw in favorites) {
+            val token = raw.trim().lowercase(Locale.US).replace('-', '_').replace(' ', '_')
+            when (token) {
+                "flash", "white_or_black_flash", "flash_white_or_black" -> {
+                    out.add("flash_white")
+                    out.add("flash_black")
+                }
+                "flash_white", "white_flash" -> out.add("flash_white")
+                "flash_black", "black_flash" -> out.add("flash_black")
+                "whip", "whip_pan" -> {
+                    out.add("whip_pan")
+                    out.add("whip_pan_right")
+                }
+                "whip_pan_right" -> out.add("whip_pan_right")
+                "zoom", "blur_zoom", "zoom_blur" -> out.add("blur_zoom")
+                "fade", "dissolve" -> out.add("dissolve")
+                "slide", "smooth_slide" -> out.add("slide")
+                "circle", "circle_open" -> out.add("circle")
+                "glitch", "rgb_glitch" -> out.add("glitch")
+                else -> if (token in TRANSITION_STYLES) out.add(token)
+            }
+        }
+        return out.distinct()
+    }
+
     fun chooseTransition(
         index: Int,
         at: Double,
@@ -406,6 +440,8 @@ object ProFx {
         transitionDuration: Double = 0.16,
         prevDuration: Double? = null,
         nextDuration: Double? = null,
+        allowGlitch: Boolean = true,
+        favoriteTransitions: List<String> = emptyList(),
     ): TransitionEdge {
         val clean = cleanBeats(beats)
         val onBeat = clean.any { abs(at - it) <= 0.28 }
@@ -413,11 +449,17 @@ object ProFx {
         val rng = seededRandom("$seed:$index:${Math.round(at * 1000.0)}")
         val energetic = onBeat || isDrop
         val pool = if (energetic || index % 3 == 0) BEAT_TRANSITIONS else SOFT_TRANSITIONS
-        // Cycle energetic styles deterministically so short edits include flash AND glitch bursts.
-        val kind = if (energetic || index % 3 == 0) {
-            pool[Math.floorMod(index + seed, pool.size)]
+        val favKinds = favoriteTransitionKinds(favoriteTransitions).filter { allowGlitch || it != "glitch" }
+        // User favourites take priority; otherwise cycle energetic styles deterministically
+        // so short edits include flash AND glitch bursts (unless memory disables glitch).
+        val kind = if (favKinds.isNotEmpty()) {
+            favKinds[Math.floorMod(index + seed, favKinds.size)]
+        } else if (energetic || index % 3 == 0) {
+            val picked = pool[Math.floorMod(index + seed, pool.size)]
+            if (!allowGlitch && picked == "glitch") "flash_white" else picked
         } else {
-            pool[rng.nextInt(pool.size)]
+            val picked = pool[rng.nextInt(pool.size)]
+            if (!allowGlitch && picked == "glitch") "dissolve" else picked
         }
         var td = clamp(transitionDuration, 0.06, 0.45)
         val adjacent = listOfNotNull(prevDuration, nextDuration).filter { it > 0.0 }
@@ -452,11 +494,13 @@ object ProFx {
             clean.any { abs(boundary - it) <= 0.28 }
         }
         val out = mutableListOf<TransitionEdge>()
+        val allowGlitch = fx.glitchLevel > 0.05
+        val lowGlitch = fx.glitchLevel <= 0.45
         for (index in 0 until shots.size - 1) {
             val prev = shots[index]
             val next = shots[index + 1]
             val at = prev.end
-            val tr = chooseTransition(
+            var tr = chooseTransition(
                 index = index,
                 at = at,
                 beats = beats,
@@ -465,7 +509,19 @@ object ProFx {
                 transitionDuration = fx.transitionDuration,
                 prevDuration = prev.duration,
                 nextDuration = next.duration,
+                allowGlitch = allowGlitch,
+                favoriteTransitions = fx.favoriteTransitions,
             )
+            if (tr.glitch && (!allowGlitch || (lowGlitch && index % 2 == 1))) {
+                val fallback = TRANSITION_STYLES.getValue("flash_white")
+                tr = tr.copy(
+                    kind = "flash_white",
+                    style = "flash_white",
+                    xfade = fallback.xfade,
+                    label = fallback.label,
+                    glitch = false,
+                )
+            }
             out.add(tr.copy(fromShot = index, toShot = index + 1))
         }
         return out

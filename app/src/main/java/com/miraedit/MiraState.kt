@@ -5,6 +5,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 const val CAPCUT_PACKAGE = "com.lemon.lvoverseas"
 const val VN_PACKAGE = "com.frontrow.vlog"
 
+val MIRA_FX_NAMES = listOf("Speed Ramp", "Beat Zoom", "Transitions", "Color Match", "Auto Captions", "SFX")
+
 data class AutomationPlan(
     val target: String,
     val packageName: String,
@@ -37,6 +39,10 @@ object MiraState {
     @Volatile var automationPlan: AutomationPlan? = null
     @Volatile var automationActive = false
     @Volatile var automationDone = false
+    @Volatile var goalText = ""
+    @Volatile var goalRunning = false
+    @Volatile var goalStep = 0
+    @Volatile var goalTotal = 0
 
     fun addListener(listener: Listener) {
         if (!listeners.contains(listener)) listeners.add(listener)
@@ -90,6 +96,33 @@ object MiraState {
         notifyChanged()
     }
 
+    fun startGoal(text: String, totalSteps: Int) {
+        goalText = text
+        goalRunning = true
+        goalStep = 0
+        goalTotal = totalSteps
+        paused = false
+        pauseReason = ""
+        hint = ""
+        action = "Goal samajh gayi — $totalSteps-step plan ready hai"
+        notifyChanged()
+    }
+
+    fun setGoalStep(step: Int, totalSteps: Int, text: String) {
+        goalStep = step.coerceIn(0, maxOf(0, totalSteps))
+        goalTotal = totalSteps
+        action = text
+        notifyChanged()
+    }
+
+    fun finishGoal(actionText: String, hintText: String = "") {
+        goalRunning = false
+        goalStep = goalTotal
+        action = actionText
+        hint = hintText
+        notifyChanged()
+    }
+
     fun stopAutomation(actionText: String = "Mira stopped") {
         automationActive = false
         automationDone = false
@@ -99,6 +132,9 @@ object MiraState {
         hint = ""
         currentPackage = ""
         currentApp = ""
+        goalRunning = false
+        goalStep = 0
+        goalText = ""
         action = actionText
         notifyChanged()
     }
