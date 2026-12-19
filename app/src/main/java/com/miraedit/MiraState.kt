@@ -70,8 +70,7 @@ object MiraState {
         }
         action = text
         notifyChanged()
-    }
-
+    }    @JvmName("setHintValue")
     fun setHint(text: String) {
         hint = text
         notifyChanged()
